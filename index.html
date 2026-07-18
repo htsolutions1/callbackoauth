@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Deriv OAuth Login</title>
+<style>
+  :root{
+    --bg:#0b0f14; --card:#131a22; --accent:#ff444f; --text:#e8edf2;
+    --muted:#8a97a3; --good:#2ecc71; --demo:#f5a623; --line:#212b35;
+  }
+  *{box-sizing:border-box;}
+  body{
+    margin:0; font-family:'Segoe UI',Roboto,Helvetica,Arial,sans-serif;
+    background:var(--bg); color:var(--text); min-height:100vh;
+    display:flex; align-items:center; justify-content:center; padding:20px;
+  }
+  .card{
+    background:var(--card); border-radius:16px; padding:32px;
+    max-width:480px; width:100%; box-shadow:0 20px 60px rgba(0,0,0,.4);
+  }
+  h1{font-size:22px; margin:0 0 8px;}
+  p.sub{color:var(--muted); margin:0 0 24px; font-size:14px; line-height:1.5;}
+  .btn{
+    display:inline-block; width:100%; text-align:center; padding:14px;
+    border-radius:10px; background:var(--accent); color:#fff; text-decoration:none;
+    font-weight:600; border:none; cursor:pointer; font-size:15px;
+  }
+  .btn:hover{opacity:.9;}
+  .acct{background:#0e141b; border:1px solid var(--line); border-radius:12px; padding:16px; margin-bottom:12px;}
+  .acct-header{display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;}
+  .badge{font-size:11px; padding:3px 8px; border-radius:20px; font-weight:700; text-transform:uppercase;}
+  .badge.real{background:rgba(46,204,113,.15); color:var(--good);}
+  .badge.demo{background:rgba(245,166,35,.15); color:var(--demo);}
+  .row{display:flex; justify-content:space-between; font-size:13px; color:var(--muted); padding:4px 0;}
+  .row span:last-child{color:var(--text); font-weight:600;}
+  .status{font-size:13px; color:var(--muted); margin-top:16px; text-align:center;}
+  .error{color:#ff6b6b; font-size:13px; margin-top:12px; text-align:center;}
+  .logout{margin-top:8px; background:transparent; color:var(--muted); border:1px solid var(--line);}
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>Deriv Account Login</h1>
+  <p class="sub">Connect your Deriv account via OAuth. Your Live and Demo accounts will appear here after you sign in.</p>
+  <div id="content"></div>
+</div>
+
+<script>
+(function(){
+  // ---- Configuration ----
+  // Your app is registered on developers.deriv.com, which uses Deriv's newer
+  // OIDC / OAuth2 + PKCE flow (auth.deriv.com), NOT the legacy oauth.deriv.com
+  // token-in-URL flow. Deriv's own docs say the code-for-token exchange must
+  // happen off the browser, so this file calls a small serverless endpoint
+  // (see token-exchange/worker.js) to do that one step. Everything else —
+  // the login redirect, the callback landing, and the account display — is
+  // handled entirely by this static page on GitHub Pages.
+  const CLIENT_ID = "33x4yt1oLTBWGsLUTHRWo";
+  const AUTH_URL = "https://auth.deriv.com/oauth2/auth";
+  const SCOPE = "trade account_manage";
+  // Point this at your deployed token-exchange function (see worker.js).
+  // Until you deploy it, login will stop at "Exchanging code..." with an error.
+  const TOKEN_EXCHANGE_ENDPOINT = "https://YOUR-WORKER-SUBDOMAIN.workers.dev/exchange";
+  const API_BASE = "https://api.derivws.com";
+
+  const STATE_KEY = "deriv_oauth_state";
+  const VERIFIER_KEY = "deriv_oauth_verifier";
+  const STORAGE_KEY = "deriv_oauth_accounts";
+
+  const content = document.getElementById("content");
+
+  function redirectUri(){
+    return window.location.origin + window.location.pathname;
+  }
+
+  function randomString(len){
+    const arr = new Uint8Array(len);
+    crypto.getRandomValues(arr);
+    return base64url(arr.buffer);
+  }
+
+  function base64url(buffer){
+    let str = "";
+    const bytes = new Uint8Array(buffer);
+    for (let i = 0; i < bytes.length; i++) str += String.fromCharCode(bytes[i]);
+    return btoa(str).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+
+  async function sha256Base64Url(text){
+    const data = new TextEncoder().encode(text);
+    const digest = await crypto.subtle.digest("SHA-256", data);
+    return base64url(digest);
+  }
+
+  function renderLogin(errorMsg){
+    content.innerHTML =
+      '<button class="btn" id="loginBtn">Login with Deriv</button>' +
+      (errorMsg ? '<div class="error">' + errorMsg + '</div>' : '') +
+      '<div class="status">You will be redirected to Deriv to sign in, then returned here automatically.</div>';
+
+    document.getElementById("loginBtn").onclick = async function(){
+      const state = randomString(32);
+      const verifier = randomString(64);
+      const challenge = await sha256Base64Url(verifier);
+      sessionStorage.setItem(STATE_KEY, state);
+      sessionStorage.setItem(VERIFIER_KEY, verifier);
+
+      const url = AUTH_URL +
+        "?response_type=code" +
+        "&client_id=" + encodeURIComponent(CLIENT_ID) +
+        "&redirect_uri=" + encodeURIComponent(redirectUri()) +
+        "&scope=" + encodeURIComponent(SCOPE) +
+        "&state=" + encodeURIComponent(state) +
+        "&code_challenge=" + encodeURIComponent(challenge) +
+        "&code_challenge_method=S256";
+
+      window.location.href = url;
+    };
+  }
+
+  function renderLoading(msg){
+    content.innerHTML = '<div class="status">' + msg + '</div>';
+  }
+
+  function renderAccounts(accounts){
+    let html = "";
+    accounts.forEach(function(a){
+      const isDemo = !!a.is_virtual;
+      html +=
+        '<div class="acct">' +
+          '<div class="acct-header">' +
+            '<strong>' + (a.loginid || a.account_id || "Account") + '</strong>' +
+            '<span class="badge ' + (isDemo ? "demo" : "real") + '">' + (isDemo ? "Demo" : "Live") + '</span>' +
+          '</div>' +
+          '<div class="row"><span>Currency</span><span>' + (a.currency || "-") + '</span></div>' +
+          '<div class="row"><span>Balance</span><span>' + (a.balance !== undefined ? a.balance : "Unavailable") + '</span></div>' +
+        '</div>';
+    });
+    html += '<button class="btn logout" id="logoutBtn">Log out</button>';
+    content.innerHTML = html;
+    document.getElementById("logoutBtn").onclick = function(){
+      localStorage.removeItem(STORAGE_KEY);
+      window.location.href = redirectUri();
+    };
+  }
+
+  async function exchangeCodeForToken(code, verifier){
+    const body = new URLSearchParams({
+      grant_type: "authorization_code",
+      client_id: CLIENT_ID,
+      code: code,
+      code_verifier: verifier,
+      redirect_uri: redirectUri()
+    });
+
+    const res = await fetch(TOKEN_EXCHANGE_ENDPOINT, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: body.toString()
+    });
+
+    if (!res.ok){
+      throw new Error("Token exchange failed (HTTP " + res.status + "). Check your worker deployment.");
+    }
+    const data = await res.json();
+    if (!data.access_token){
+      throw new Error("No access_token in exchange response.");
+    }
+    return data.access_token;
+  }
+
+  async function fetchAccounts(accessToken){
+    // NOTE: verify this exact path against your Deriv API OpenAPI spec
+    // (schemas.zip on developers.deriv.com) — this is the documented pattern
+    // for REST calls on the new platform (Deriv-App-ID header + Bearer token).
+    const res = await fetch(API_BASE + "/trading/v1/options/accounts", {
+      headers: {
+        "Deriv-App-ID": CLIENT_ID,
+        "Authorization": "Bearer " + accessToken
+      }
+    });
+    if (!res.ok){
+      throw new Error("Could not load accounts (HTTP " + res.status + ").");
+    }
+    const data = await res.json();
+    return data.accounts || data.data || [];
+  }
+
+  async function handleCallback(code, state){
+    const storedState = sessionStorage.getItem(STATE_KEY);
+    const verifier = sessionStorage.getItem(VERIFIER_KEY);
+    sessionStorage.removeItem(STATE_KEY);
+    sessionStorage.removeItem(VERIFIER_KEY);
+
+    if (!storedState || state !== storedState){
+      renderLogin("State mismatch detected — possible CSRF attempt. Please try logging in again.");
+      return;
+    }
+    if (!verifier){
+      renderLogin("Missing PKCE verifier (session may have expired). Please log in again.");
+      return;
+    }
+
+    window.history.replaceState({}, document.title, redirectUri());
+
+    try {
+      renderLoading("Exchanging authorization code for a token&hellip;");
+      const accessToken = await exchangeCodeForToken(code, verifier);
+
+      renderLoading("Loading your Live and Demo accounts&hellip;");
+      const accounts = await fetchAccounts(accessToken);
+
+      if (!accounts.length){
+        renderLogin("Signed in, but no accounts were returned.");
+        return;
+      }
+
+      renderAccounts(accounts);
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(accounts));
+    } catch (err){
+      renderLogin(err.message || "Something went wrong during login.");
+    }
+  }
+
+  function init(){
+    const params = new URLSearchParams(window.location.search);
+    const code = params.get("code");
+    const state = params.get("state");
+    const errorParam = params.get("error");
+
+    if (errorParam){
+      window.history.replaceState({}, document.title, redirectUri());
+      renderLogin("Deriv returned an error: " + errorParam);
+      return;
+    }
+
+    if (code){
+      handleCallback(code, state);
+      return;
+    }
+
+    const cached = localStorage.getItem(STORAGE_KEY);
+    if (cached){
+      try {
+        renderAccounts(JSON.parse(cached));
+        return;
+      } catch(e){ /* fall through to login */ }
+    }
+
+    renderLogin();
+  }
+
+  init();
+})();
+</script>
+</body>
+</html>
